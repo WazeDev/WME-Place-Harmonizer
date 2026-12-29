@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        WME Place Harmonizer
 // @namespace   WazeUSA
-// @version     2026.11.17.01
+// @version     2026.12.28.01
 // @description Harmonizes, formats, and locks a selected place
 // @author      WMEPH Development Group
 // @include      https://www.waze.com/editor*
@@ -40,7 +40,8 @@
   // **************************************************************************************************************
   const SHOW_UPDATE_MESSAGE = true;
   const SCRIPT_UPDATE_MESSAGE = [
-    'Fixed the WMEPH banner not updating after adding a phone # or URL, either in WME or with the WMEPH Add buttons.',
+    'Fixed an issue where pressing Enter in the address editor would not save the address after linking a Google place from the WMEPH banner.',
+    'Thanks G-W1Z !',
   ];
 
   // **************************************************************************************************************
@@ -5983,23 +5984,40 @@
         //         harmonizePlaceGo(this.args.venue, 'harmonize'); // Rerun the script to update fields and lock
       }
 
+   
       action2() {
-        clickGeneralTab();
-        const venueName = this.args.venue.name;
-        $('wz-button.external-provider-add-new').click();
-        setTimeout(() => {
+        // Keep the working native opening path; prefill once without forcing focus.
+        const { id, name } = this.args.venue;
+        let button = document.querySelector('wz-button.external-provider-add-new');
+        if (!button) {
           clickGeneralTab();
-          setTimeout(() => {
-            const autocomplete = document.querySelector('div.external-provider-edit-form wz-autocomplete');
-            const input = autocomplete?.shadowRoot?.querySelector('wz-text-input')?.shadowRoot?.querySelector('input');
-            if (input) {
-              input.focus();
-              input.value = venueName;
-              input.dispatchEvent(new Event('input', { bubbles: true })); // NOTE: jquery trigger('input') and other event calls did not work.
-            }
-          }, 100);
-        }, 100);
+          button = document.querySelector('wz-button.external-provider-add-new');
+        }
+        if (!button) return;
+        button.click();
+        if (!name) return;
+        const selector = 'div.external-provider-edit-form wz-autocomplete';
+        const deadline = performance.now() + 1000;
+        const prefill = async () => {
+          const autocomplete = document.querySelector(selector);
+          const input = autocomplete?.shadowRoot?.querySelector('wz-text-input')?.shadowRoot?.querySelector('input');
+          if (!input) {
+            if (performance.now() < deadline) requestAnimationFrame(prefill);
+            return;
+          }
+          try {
+            const selection = await sdk.Editing.getSelection();
+            if (selection?.objectType !== 'venue' || selection.ids?.length !== 1 || String(selection.ids[0]) !== String(id)) return;
+            if (!input.isConnected || document.querySelector(selector) !== autocomplete || input.value) return;
+            input.value = name;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          } catch (error) {
+            console.warn('WMEPH: provider search prefill skipped', error);
+          }
+        };
+        requestAnimationFrame(prefill);
       }
+
 
       preProcess() {
         // If no Google link and severity would otherwise allow locking, ask if user wants to lock anyway.
