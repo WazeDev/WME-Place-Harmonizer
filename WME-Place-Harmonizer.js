@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        WME Place Harmonizer
 // @namespace   WazeUSA
-// @version     2026.11.17.01
+// @version     2026.12.28.01
 // @description Harmonizes, formats, and locks a selected place
 // @author      WMEPH Development Group
 // @include      https://www.waze.com/editor*
@@ -40,7 +40,8 @@
   // **************************************************************************************************************
   const SHOW_UPDATE_MESSAGE = true;
   const SCRIPT_UPDATE_MESSAGE = [
-    'Fixed the WMEPH banner not updating after adding a phone # or URL, either in WME or with the WMEPH Add buttons.',
+    'Fixed an issue where pressing Enter in the address editor would not save the address after linking a Google place from the WMEPH banner.',
+    'Thanks G-W1Z !',
   ];
 
   // **************************************************************************************************************
