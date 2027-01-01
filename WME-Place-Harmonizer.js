@@ -165,15 +165,22 @@
     }
   }
 
+  // updatedOn may not advance until Save, while lockRank changes immediately.
+  // Cache the lock rank used to evaluate severity, including for unsaved RPPs.
+  function highlightCacheEntry(venue, severity) {
+    return { s: severity, u: venue.updatedOn || -1, lockRank: venue.lockRank };
+  }
+
+  function isHighlightCacheCurrent(venue, cached) {
+    return !!cached && cached.u === (venue.updatedOn || -1) && cached.lockRank === venue.lockRank;
+  }
+
   async function updateVenueSeverityCache(venue) {
     if (!venue || !venue.id) return;
     // Recalculate severity based on current corrected venue state
     const severity = await harmonizePlaceGo(venue, 'highlight', undefined, false);
     // Update cache with new severity and timestamp
-    addToResultsCache(venue.id, {
-      s: severity,
-      u: venue.updatedOn || -1,
-    });
+    addToResultsCache(venue.id, highlightCacheEntry(venue, severity));
     logDev(`Cached severity for venue ${venue.id}: ${severity}`);
   }
 
@@ -230,14 +237,17 @@
   // State flags
   let _disableHighlightTest = false; // Set to true to temporarily disable highlight checks immediately when venues change.
   let _isHarmonizing = false; // Prevent recursive harmonization when venue data changes during harmonization
-  // Count of harmonize passes in flight. Async passes interleave, so a save/restore of the boolean
-  // (restore to "what it was when I started") can leave it stuck true. _isHarmonizing mirrors depth > 0.
+  // Count of harmonize passes in flight. The execution queue serializes them;
+  // _isHarmonizing mirrors depth > 0 for existing event guards.
   let _harmonizeDepth = 0;
   // Change record: which venues WMEPH changed, and what each field was. The only writer is markChanged().
   // Green highlighting and the save/leave clear rules read from here.
   const WMEPH_CHANGES = {};
   let _selectedVenueId = null; // Venue the edit panel is showing; used to decide whether leaving it clears green
-  let _pendingReharmonize = false; // Set when a venue change arrives mid-harmonize; a single re-run is queued after it finishes
+  let _pendingReharmonize = null; // Venue ID, never a request to harmonize a different selection.
+  let _harmonizeTail = Promise.resolve(); // Shared flags and banner state must not be used by overlapping passes.
+  let _activeFullVenueId = null;
+  let _undoGeneration = 0;
   // The venue as WMEPH last left it after its own write, per venue ID (each value is a key -> JSON map).
   // A change event whose venue still matches this is the echo of WMEPH's write. Any other edit, such as a phone
   // or URL typed into WME, changes the venue and must be treated as a user change.
@@ -8267,13 +8277,14 @@
 
     const venue = await getSelectedVenue();
     if (venueProxies.map((proxy) => proxy.id).includes(venue?.id)) {
-      const hasBanner = $('#WMEPH_banner').length > 0;
+      const hasBanner = $('#WMEPH_banner').data('venueId') === venue.id;
+      if (wasUndoAction && _pendingReharmonize === venue.id) _pendingReharmonize = null;
       logDev(`onVenuesChanged: banner=${hasBanner}, harmonizing=${_isHarmonizing}, undid=${wasUndoAction}`);
 
       // Invalidate cache for this venue when external changes are detected
       // (ensures stale data from undo doesn't persist)
       const cachedResult = _resultsCache[venue.id];
-      if (cachedResult && venue.updatedOn && venue.updatedOn > cachedResult.u) {
+      if (cachedResult && !isHighlightCacheCurrent(venue, cachedResult)) {
         delete _resultsCache[venue.id];
         logDev(`Invalidated cache for venue ${venue.id} — external changes detected`);
       }
@@ -8287,10 +8298,10 @@
       } else if (hasBanner && venue?.id && _isHarmonizing && !wasUndoAction) {
         // A change arrived mid-harmonize and would otherwise be dropped (its banner would be built from stale data).
         // Queue one re-run; harmonizePlaceGo_impl runs it when the current pass finishes.
-        _pendingReharmonize = true;
+        _pendingReharmonize = venue.id;
       } else if (hasBanner && venue?.id && !_isHarmonizing && !wasUndoAction) {
         // Auto-harmonize when venue with banner is modified (but not if already harmonizing or user just undid)
-        await harmonizePlaceGo(venue, 'harmonize');
+        await harmonizePlaceGo(venue, 'harmonize', undefined, undefined, true);
       } else if (wasUndoAction) {
         logDev('Skipped re-harmonization — user performed undo');
       }
@@ -8458,8 +8469,6 @@
       venues = [];
     }
 
-    const storedBannServ = _servicesBanner;
-    const storedBannButt2 = _buttonBanner2;
     const t0 = performance.now();
     const doHighlight = $('#WMEPH-ColorHighlighting').prop('checked');
     const disableRankHL = $('#WMEPH-DisableRankHL').prop('checked');
@@ -8489,9 +8498,9 @@
             let severity;
             let cachedResult;
             // eslint-disable-next-line no-cond-assign
-            if (force || (cachedResult = _resultsCache[id]) === undefined || venue.updatedOn > cachedResult.u) {
+            if (force || !isHighlightCacheCurrent(venue, (cachedResult = _resultsCache[id]))) {
               severity = await harmonizePlaceGo(venue, 'highlight', undefined, false); // false = cache miss
-              addToResultsCache(id, { s: severity, u: venue.updatedOn || -1 });
+              addToResultsCache(id, highlightCacheEntry(venue, severity));
             } else {
               severity = cachedResult.s;
               wmephStats.cacheHits++; // Direct cache hit (no harmonizePlaceGo call)
@@ -8550,8 +8559,6 @@
     const venue = await getSelectedVenue();
     if (venue) {
       venue.wmephSeverity = await harmonizePlaceGo(venue, 'highlight');
-      _servicesBanner = storedBannServ;
-      _buttonBanner2 = storedBannButt2;
     }
   }
 
@@ -8564,14 +8571,12 @@
     // Listen for venue data changes (when existing venues are modified)
     sdk.Events.on({
       eventName: 'wme-data-model-objects-changed',
-      eventHandler: () => {
-        errorHandler(async () => {
-          // Only refresh highlights if not currently harmonizing (avoid clearing cache during harmonization)
-          // harmonizePlaceGo will handle cache clearing and refresh for its own venue
-          if (!_isHarmonizing && !_disableHighlightTest) {
-            await refreshAllHighlights();
-          }
-        });
+      eventHandler: (event) => {
+        if (event?.dataModelName && event.dataModelName !== 'venues') return;
+        // Never discard an unsaved lock edit just because validation/highlighting is busy.
+        // The refresh queue coalesces repeated requests; the harmonization queue
+        // separately serializes the actual read-only severity evaluations.
+        errorHandler(refreshAllHighlights);
       },
     });
 
@@ -8956,8 +8961,11 @@
     if (venue) {
       blurAll(); // focus away from current cursor position
       _disableHighlightTest = true;
-      await harmonizePlaceGo(venue, 'harmonize');
-      _disableHighlightTest = false;
+      try {
+        await harmonizePlaceGo(venue, 'harmonize');
+      } finally {
+        _disableHighlightTest = false;
+      }
       await refreshAllHighlights();
     } else {
       // Remove duplicate labels
@@ -10503,7 +10511,9 @@
         // Add green highlighting to edit panel fields that have been updated by WMEPH
         UPDATED_FIELDS.updateEditPanelHighlights();
 
-        assembleBanner(args.chainIsClosed).catch((e) => logDev(e)); // Run async without awaiting - Google links process in background
+        // Render the validation rows before releasing the shared flag/banner state.
+        // Google link requests remain asynchronous inside assembleBanner.
+        await assembleBanner(args.chainIsClosed, venueID).catch((e) => logDev(e));
 
         executeMultiAction(actions);
       }
@@ -10535,18 +10545,16 @@
         logDev('Harmonization complete, cache will update on deselection');
       }
       // Run the one queued re-harmonize (set by onVenuesChanged during a pass) once the LAST pass in flight finishes,
-      // whatever its type: a highlight pass from refreshAllHighlights also holds _isHarmonizing, and an undo's change
-      // event often lands during it. Keyed on depth, not wasHarmonizing, because overlapping passes need not nest.
-      if (_harmonizeDepth === 0 && _pendingReharmonize) {
-        _pendingReharmonize = false;
+      // whatever its type: a highlight pass also holds _isHarmonizing. The queued request
+      // is bound to the venue that changed, not whatever is selected next.
+      if (_harmonizeDepth === 0 && _pendingReharmonize !== null) {
+        const pendingId = _pendingReharmonize;
+        _pendingReharmonize = null;
         const selected = await getSelectedVenue();
-        // The queue is only ever set for the selected venue, so rebuild whatever is selected now (the last pass may
-        // have been a highlight pass on some other venue).
-        if (selected?.id) {
-          logDev('Running queued re-harmonize for', selected.id);
-          setTimeout(() => {
-            harmonizePlaceGo(selected, 'harmonize').catch((e) => console.error('WMEPH: queued re-harmonize failed', e));
-          }, 0);
+        if (selected?.id === pendingId && !_userJustUndid) {
+          logDev('Running queued re-harmonize for', pendingId);
+          // Do not await a pass queued behind this one.
+          harmonizePlaceGo(selected, 'harmonize', undefined, undefined, true).catch((e) => console.error('WMEPH: queued re-harmonize failed', e));
         }
       }
     }
@@ -10562,7 +10570,34 @@
    * @param {boolean} isCacheHit Optional flag indicating if this is a highlight from cache lookup.
    * @returns {*} Result from harmonizePlaceGo_impl implementation.
    */
-  async function harmonizePlaceGo(venue, useFlag, actions, isCacheHit) {
+  function harmonizePlaceGo(venue, useFlag, actions, isCacheHit, isQueuedRefresh = false) {
+    // The SDK is asynchronous. The flag container and banner globals still belong
+    // to one pass at a time, so serialize both highlight and full validation.
+    const undoGeneration = _undoGeneration;
+    const task = _harmonizeTail.then(async () => {
+      const full = useFlag === 'harmonize';
+      if (full) {
+        const selected = await getSelectedVenue();
+        if (isQueuedRefresh && undoGeneration !== _undoGeneration) return;
+        if (!selected || selected.id !== venue.id || !selected.approved || selected.lockRank >= USER.rank) return;
+        venue = selected; // Re-read after waiting; don't act on an obsolete snapshot.
+        _activeFullVenueId = venue.id;
+      }
+      // Preserve the live panel globals during highlight-only passes. Save/restore
+      // inside the serialized pass, never around an entire asynchronous map scan.
+      const panelState = [_servicesBanner, _buttonBanner2, _dupeBanner, _dupeHNRangeList];
+      try {
+        return await runHarmonizePass(venue, useFlag, actions, isCacheHit);
+      } finally {
+        if (full) _activeFullVenueId = null;
+        else [_servicesBanner, _buttonBanner2, _dupeBanner, _dupeHNRangeList] = panelState;
+      }
+    });
+    _harmonizeTail = task.catch(() => {}); // A failed pass must not poison the queue.
+    return task;
+  }
+
+  async function runHarmonizePass(venue, useFlag, actions, isCacheHit) {
     const startTime = performance.now();
     try {
       return await harmonizePlaceGo_impl(venue, useFlag, actions);
@@ -10674,10 +10709,19 @@
    * @async
    * @param {boolean} chainIsClosed Whether the venue is part of a closed chain (affects display).
    */
-  async function assembleBanner(chainIsClosed) {
+  async function assembleBanner(chainIsClosed, expectedVenueId) {
     const flags = FlagBase.currentFlags.getOrderedFlags();
-    const venue = await getSelectedVenue();
-    if (!venue) return;
+    let venue = await getSelectedVenue();
+    if (!venue || venue.id !== expectedVenueId) return;
+    // Selection can arrive before WME mounts its edit panel, particularly for new
+    // venues. Retry the UI mount only, never repeat harmonization/map writes.
+    for (let attempt = 0; !$('#wmeph-panel').length && attempt < 5; attempt++) {
+      await updateWmephPanel();
+      if (!$('#wmeph-panel').length) await new Promise((resolve) => setTimeout(resolve, 100));
+      venue = await getSelectedVenue();
+      if (!venue || venue.id !== expectedVenueId) return;
+    }
+    if (!$('#wmeph-panel').length) return;
     logDev('Building banners');
     let dupesFound = 0;
     let $rowDiv;
@@ -10790,9 +10834,11 @@
       $('#WMEPH_banner').empty();
     }
     const bgColor = SEVERITY_COLORS[totalSeverity] || SEVERITY_COLORS[SEVERITY.GREEN];
-    $('#WMEPH_banner').css({ 'background-color': bgColor }).append(rowDivs);
+    $('#WMEPH_banner').data('venueId', venue.id).css({ 'background-color': bgColor }).append(rowDivs);
 
     await assembleServicesBanner(chainIsClosed);
+    const currentVenue = await getSelectedVenue();
+    if (currentVenue?.id !== expectedVenueId || $('#WMEPH_banner').data('venueId') !== expectedVenueId) return;
 
     //  Build general banners (below the Services)
     rowDivs = [];
@@ -10867,6 +10913,7 @@
       const promises = venue.externalProviderIds.map((placeId) => _googlePlaces.getPlace(placeId));
       const googleResults = await Promise.all(promises);
       const selectedVenue = await getSelectedVenue();
+      if (venue.id !== selectedVenue?.id) return;
       $('#wmeph-google-link-info').remove();
       // Compare to venue to make sure a different place hasn't been selected since the results were requested.
       if (googleResults.length && venue?.id === selectedVenue?.id) {
@@ -11208,6 +11255,9 @@
    * @param {boolean} chainIsClosed Whether the venue is part of a closed chain (affects display).
    */
   async function assembleServicesBanner(chainIsClosed) {
+    const banner = $('#WMEPH_banner');
+    const venue = await getSelectedVenue();
+    if (!venue || banner.data('venueId') !== venue.id || $('#WMEPH_banner')[0] !== banner[0]) return;
     if ($('#WMEPH_services').length === 0) {
       $('#WMEPH_banner').after(
         $('<div id="WMEPH_services">').css({
@@ -11222,8 +11272,7 @@
       $('#WMEPH_services').empty();
     }
 
-    const venue = await getSelectedVenue();
-    if (venue && !chainIsClosed && !$('#WMEPH-HideServicesButtons').prop('checked')) {
+    if (!chainIsClosed && !$('#WMEPH-HideServicesButtons').prop('checked')) {
       // setup Add Service Buttons for suggested services
       const rowDivs = [];
       if (!isVenueResidential(venue)) {
@@ -11779,8 +11828,10 @@
 
     const canEdit = venue.approved && venue.lockRank < USER.rank;
     updateElementEnabledOrVisible($runButton, { enabled: canEdit });
-    updateElementEnabledOrVisible($websiteButton, { enabled: venue.url?.trim().length, visible: !isVenueResidential(venue) });
-    updateElementEnabledOrVisible($googleSearchButton, { enabled: !isVenueResidential(venue), visible: !isVenueResidential(venue) });
+    // Retain the three-button layout for residential points as well as public places.
+    // Keep non-applicable actions disabled rather than hiding their buttons.
+    updateElementEnabledOrVisible($websiteButton, { enabled: !isVenueResidential(venue) && !!venue.url?.trim().length, visible: true });
+    updateElementEnabledOrVisible($googleSearchButton, { enabled: !isVenueResidential(venue), visible: true });
     updateElementEnabledOrVisible($plugshareSearchButton, { visible: isVenueChargingStation(venue) });
 
     if (getWMEPHSetting('WMEPH-EnableCloneMode') === '1') {
@@ -14403,7 +14454,7 @@
       eventName: 'wme-data-model-objects-changed',
       eventHandler: () => {
         errorHandler(async () => {
-          if ($('#WMEPH_banner').length > 0) {
+          if ($('#WMEPH_banner').length > 0 && _activeFullVenueId === null) {
             await updateServicesChecks();
             await assembleServicesBanner();
           }
@@ -14417,6 +14468,8 @@
       eventHandler: () => {
         errorHandler(() => {
           _userJustUndid = true;
+          _undoGeneration++;
+          _pendingReharmonize = null;
           logDev('User performed undo action');
         });
       },
@@ -14441,7 +14494,27 @@
    * Performs single layer redraw at the end for efficiency.
    * Called when user toggles highlight settings or when data changes significantly.
    */
-  async function refreshAllHighlights() {
+  let _highlightRefreshTask = null;
+  let _highlightRefreshRequested = false;
+
+  function refreshAllHighlights() {
+    _highlightRefreshRequested = true;
+    if (!_highlightRefreshTask) {
+      _highlightRefreshTask = (async () => {
+        try {
+          do {
+            _highlightRefreshRequested = false;
+            await refreshAllHighlightsPass();
+          } while (_highlightRefreshRequested);
+        } finally {
+          _highlightRefreshTask = null;
+        }
+      })();
+    }
+    return _highlightRefreshTask;
+  }
+
+  async function refreshAllHighlightsPass() {
     // Don't highlight if WME Venues layer is hidden
     const venuesLayerVisible = await sdk.Map.isLayerVisible({ layerName: 'venues' });
     if (!venuesLayerVisible) {
